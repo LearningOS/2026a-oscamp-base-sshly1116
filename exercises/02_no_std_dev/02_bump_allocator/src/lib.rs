@@ -74,7 +74,28 @@ unsafe impl GlobalAlloc for BumpAllocator {
         // 5. Atomically update next to end using compare_exchange
         //    (if CAS fails, another thread raced — retry in a loop)
         // 6. Return the aligned address as a pointer
-        todo!()
+        let mask = layout.align() - 1;
+        let mut current = self.next.load(Ordering::Relaxed);
+        loop {
+            let Some(start) = current.checked_add(mask).map(|x| x & !mask) else {
+                return null_mut();
+            };
+            let Some(end) = start
+                .checked_add(layout.size())
+                .filter(|&end| end <= self.heap_end)
+            else {
+                return null_mut();
+            };
+            match self.next.compare_exchange_weak(
+                current,
+                end,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return start as *mut u8,
+                Err(next) => current = next,
+            }
+        }
     }
 
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {

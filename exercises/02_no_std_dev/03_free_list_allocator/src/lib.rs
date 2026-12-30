@@ -46,6 +46,7 @@ struct FreeBlock {
 }
 
 pub struct FreeListAllocator {
+    busy: core::sync::atomic::AtomicBool,
     heap_start: usize,
     heap_end: usize,
     /// Bump pointer: unallocated region starts here
@@ -66,11 +67,30 @@ unsafe impl Send for FreeListAllocator {}
 #[cfg(not(test))]
 unsafe impl Sync for FreeListAllocator {}
 
+struct Guard<'a>(&'a core::sync::atomic::AtomicBool);
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
 impl FreeListAllocator {
+    fn acquire(&self) -> Guard<'_> {
+        use core::sync::atomic::Ordering;
+        while self
+            .busy
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Guard(&self.busy)
+    }
+
     /// # Safety
     /// `heap_start..heap_end` must be a valid readable and writable memory region.
     pub unsafe fn new(heap_start: usize, heap_end: usize) -> Self {
         Self {
+            busy: core::sync::atomic::AtomicBool::new(false),
             heap_start,
             heap_end,
             bump_next: core::sync::atomic::AtomicUsize::new(heap_start),
@@ -119,7 +139,35 @@ unsafe impl GlobalAlloc for FreeListAllocator {
         // TODO: Step 2 — no suitable block in free_list, allocate from bump region
         //
         // Same logic as 02_bump_allocator's alloc
-        todo!()
+        let _guard = self.acquire();
+        let mut prev: *mut FreeBlock = null_mut();
+        let mut curr = self.free_list_head();
+        // The guard keeps all free nodes exclusively accessible during traversal.
+        unsafe {
+            while !curr.is_null() {
+                if curr.addr() % align == 0 && (*curr).size >= size {
+                    if prev.is_null() {
+                        self.set_free_list_head((*curr).next);
+                    } else {
+                        (*prev).next = (*curr).next;
+                    }
+                    return curr.cast();
+                }
+                prev = curr;
+                curr = (*curr).next;
+            }
+        }
+        let next = self.bump_next.load(core::sync::atomic::Ordering::Relaxed);
+        debug_assert!(next >= self.heap_start);
+        let Some(start) = next.checked_add(align - 1).map(|n| n & !(align - 1)) else {
+            return null_mut();
+        };
+        let Some(end) = start.checked_add(size).filter(|&n| n <= self.heap_end) else {
+            return null_mut();
+        };
+        self.bump_next
+            .store(end, core::sync::atomic::Ordering::Relaxed);
+        start as *mut u8
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -131,7 +179,15 @@ unsafe impl GlobalAlloc for FreeListAllocator {
         // 1. Cast ptr to *mut FreeBlock
         // 2. Write FreeBlock { size, next: current list head }
         // 3. Update free_list head to ptr
-        todo!()
+        let _guard = self.acquire();
+        let block = ptr.cast::<FreeBlock>();
+        unsafe {
+            block.write(FreeBlock {
+                size,
+                next: self.free_list_head(),
+            });
+        }
+        self.set_free_list_head(block);
     }
 }
 
